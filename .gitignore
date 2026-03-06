@@ -1,0 +1,30 @@
+__pycache__/
+*.pyc
+*.pyo
+
+# Generated outputs
+output/
+results/
+uploads/
+
+# Input images
+input/
+
+# Node modules
+web/node_modules/
+
+# Environment
+.env
+*.egg-info/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Numpy files
+*.npy
+web/dist/
