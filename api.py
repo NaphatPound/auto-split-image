@@ -57,7 +57,7 @@ def _quantize_mask(mask_img: Image.Image) -> Image.Image:
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -75,6 +75,7 @@ def _run_pipeline_phase1(
     job_id: str,
     image_path: Path,
     mask_path: Optional[Path],
+    full_image_path: Optional[Path],
     remove_bg: bool,
     auto_mask: bool,
     tolerance: int,
@@ -86,10 +87,15 @@ def _run_pipeline_phase1(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        # Load image
+        # Load base image (used for mask generation)
         job["progress"] = 5
         job["step"] = "Loading image"
         image = Image.open(image_path).convert("RGBA")
+
+        # Load full complete image if provided (used for extraction)
+        full_image = None
+        if full_image_path is not None:
+            full_image = Image.open(full_image_path).convert("RGBA")
 
         # Optional background removal
         if remove_bg:
@@ -100,7 +106,14 @@ def _run_pipeline_phase1(
             image.save(nobg_path, "PNG")
             job["files"].append("nobg.png")
 
-        # Generate or load mask
+            if full_image is not None:
+                job["step"] = "Removing background (full image)"
+                full_image = remove_background(full_image)
+                full_nobg_path = out_dir / "full_nobg.png"
+                full_image.save(full_nobg_path, "PNG")
+                job["files"].append("full_nobg.png")
+
+        # Generate or load mask (always from base image)
         if auto_mask:
             job["progress"] = 30
             job["step"] = "Generating body-part mask"
@@ -120,8 +133,14 @@ def _run_pipeline_phase1(
                 job["files"].append("mask.png")
 
         # Save processed image for phase 2 to reload
+        # If full_image provided, use it for extraction; otherwise use base image
         processed_path = out_dir / "_processed_image.png"
-        image.save(processed_path, "PNG")
+        extract_image = full_image if full_image is not None else image
+        extract_image.save(processed_path, "PNG")
+
+        # Also save the base image separately (for mask editor background)
+        base_path = out_dir / "_base_image.png"
+        image.save(base_path, "PNG")
 
         # Always pause here — let the user review/edit the mask
         job["progress"] = 40
@@ -155,13 +174,9 @@ def _run_pipeline_phase2(
     try:
         width, height = image.size
 
-        # Validate dimensions
+        # Resize mask if dimensions don't match (e.g. base image != full image)
         if image.size != mask.size:
-            job["status"] = "error"
-            job["error"] = (
-                f"Image size {image.size} does not match mask size {mask.size}"
-            )
-            return
+            mask = mask.resize(image.size, Image.NEAREST)
 
         image_array = np.array(image)
         mask_array = np.array(mask)
@@ -215,6 +230,7 @@ async def process_image(
     background_tasks: BackgroundTasks,
     image: UploadFile = File(...),
     mask: Optional[UploadFile] = File(None),
+    full_image: Optional[UploadFile] = File(None),
     remove_bg: bool = Form(True),
     auto_mask: bool = Form(True),
     tolerance: int = Form(0),
@@ -235,6 +251,12 @@ async def process_image(
     if mask is not None:
         mask_path = job_dir / mask.filename
         mask_path.write_bytes(await mask.read())
+
+    # Save optional full complete image
+    full_image_path = None
+    if full_image is not None:
+        full_image_path = job_dir / full_image.filename
+        full_image_path.write_bytes(await full_image.read())
 
     # Validate options
     if not auto_mask and mask_path is None:
@@ -260,6 +282,7 @@ async def process_image(
         job_id,
         image_path,
         mask_path,
+        full_image_path,
         remove_bg,
         auto_mask,
         tolerance,
@@ -272,12 +295,6 @@ async def process_image(
 @app.post("/api/recalc-mask/{job_id}")
 async def recalc_mask(job_id: str, min_region: int = Form(500)):
     """Re-run cleanup on the raw segmentation with a new min_region threshold."""
-    job = jobs.get(job_id)
-    if job is None:
-        return {"error": "Job not found."}
-    if job["status"] != "mask_ready":
-        return {"error": "Job is not in mask_ready state."}
-
     out_dir = RESULTS_DIR / job_id
     raw_path = out_dir / "_raw_group_map.npy"
     if not raw_path.exists():
@@ -291,70 +308,292 @@ async def recalc_mask(job_id: str, min_region: int = Form(500)):
     return {"ok": True, "min_region": min_region}
 
 
-@app.post("/api/fill-unmapped/{job_id}")
-async def fill_unmapped(job_id: str):
-    """Fill unmasked opaque areas with the nearest mask color.
-
-    Pixels that are black (no mask) but NOT transparent in the original
-    image get assigned the nearest body-part color via distance propagation.
-    """
-    from scipy.ndimage import distance_transform_edt
-
-    job = jobs.get(job_id)
-    if job is None:
-        return {"error": "Job not found."}
-    if job["status"] != "mask_ready":
-        return {"error": "Job is not in mask_ready state."}
-
-    out_dir = RESULTS_DIR / job_id
-    mask_path = out_dir / "mask.png"
-    processed_path = out_dir / "_processed_image.png"
-
-    if not mask_path.exists() or not processed_path.exists():
-        return {"error": "Required files not found."}
-
-    # Load current mask and original image alpha
-    mask_img = Image.open(mask_path).convert("RGB")
-    mask_arr = np.array(mask_img)
-    orig = Image.open(processed_path).convert("RGBA")
-    alpha = np.array(orig)[:, :, 3]
-
-    # Build group map from current mask colors
+def _mask_to_group_map(mask_arr: np.ndarray) -> np.ndarray:
+    """Convert an RGB mask array to a group id map."""
     h, w = mask_arr.shape[:2]
     group_map = np.zeros((h, w), dtype=np.int32)
-    group_names = list(BODY_PART_COLORS.keys())
-    for idx, part_name in enumerate(group_names, start=1):
+    for idx, part_name in enumerate(BODY_PART_COLORS.keys(), start=1):
         color = np.array(BODY_PART_COLORS[part_name], dtype=np.uint8)
-        match = np.all(mask_arr == color, axis=2)
-        group_map[match] = idx
+        group_map[np.all(mask_arr == color, axis=2)] = idx
+    return group_map
 
-    # Find pixels to fill: opaque in original (alpha > 10) AND unmasked (group 0)
+
+def _fill_unmapped_pixels(group_map: np.ndarray, alpha: np.ndarray) -> int:
+    """Fill unmasked opaque pixels with nearest mapped color. Returns fill count."""
+    from scipy.ndimage import distance_transform_edt
+
     opaque = alpha > 10
     unmapped = (group_map == 0) & opaque
     mapped = (group_map > 0)
 
     if not unmapped.any() or not mapped.any():
-        return {"ok": True, "filled": 0}
+        return 0
 
-    # Use distance transform to find nearest mapped pixel for each unmapped pixel
-    _, nearest_indices = distance_transform_edt(~mapped, return_distances=True, return_indices=True)
+    _, nearest_indices = distance_transform_edt(
+        ~mapped, return_distances=True, return_indices=True
+    )
 
-    # Assign unmapped opaque pixels the group of their nearest mapped pixel
-    filled_count = 0
-    for y in range(h):
-        for x in range(w):
-            if unmapped[y, x]:
-                ny, nx = nearest_indices[0, y, x], nearest_indices[1, y, x]
-                group_map[y, x] = group_map[ny, nx]
-                filled_count += 1
+    fill_count = 0
+    ys, xs = np.where(unmapped)
+    for y, x in zip(ys, xs):
+        ny, nx = nearest_indices[0, y, x], nearest_indices[1, y, x]
+        group_map[y, x] = group_map[ny, nx]
+        fill_count += 1
 
-    # Rebuild mask from updated group map
-    new_mask = np.zeros_like(mask_arr)
-    for idx, part_name in enumerate(group_names, start=1):
+    return fill_count
+
+
+def _group_map_to_mask_array(group_map: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Convert group map to RGB mask array."""
+    mask_arr = np.zeros((h, w, 3), dtype=np.uint8)
+    for idx, part_name in enumerate(BODY_PART_COLORS.keys(), start=1):
         color = BODY_PART_COLORS[part_name]
-        part_mask = (group_map == idx)
-        new_mask[part_mask] = color
+        mask_arr[group_map == idx] = color
+    return mask_arr
 
+
+@app.post("/api/recalc-from-edit/{job_id}")
+async def recalc_from_edit(
+    job_id: str,
+    mask: Optional[UploadFile] = File(None),
+    min_region: int = Form(500),
+    fill_gaps: bool = Form(True),
+):
+    """Recalc using the user-edited mask as base.
+
+    1. Take the edited mask (from canvas) or current mask on disk
+    2. Quantize canvas colors to palette
+    3. Cleanup small regions (< min_region)
+    4. Fill unmapped opaque areas with nearest color
+    """
+    import traceback as _tb
+    try:
+        out_dir = RESULTS_DIR / job_id
+        mask_path = out_dir / "mask.png"
+        base_img_path = out_dir / "_base_image.png"
+
+        if not mask_path.exists() and mask is None:
+            return {"error": "No mask found on disk and none uploaded."}
+
+        # Load edited mask from canvas or from disk
+        if mask is not None:
+            mask_bytes = await mask.read()
+            raw_mask = Image.open(io.BytesIO(mask_bytes))
+            base_mask = _quantize_mask(raw_mask)
+        else:
+            base_mask = Image.open(mask_path).convert("RGB")
+
+        mask_arr = np.array(base_mask)
+        h, w = mask_arr.shape[:2]
+
+        # Convert to group map
+        group_map = _mask_to_group_map(mask_arr)
+
+        # Cleanup small regions
+        group_map = _cleanup_small_regions(group_map, min_pixels=min_region)
+
+        # Fill unmapped opaque areas (use base image alpha, not full image)
+        filled = 0
+        if fill_gaps and base_img_path.exists():
+            alpha = np.array(Image.open(base_img_path).convert("RGBA"))[:, :, 3]
+            filled = _fill_unmapped_pixels(group_map, alpha)
+
+        # Save result
+        new_mask = _group_map_to_mask_array(group_map, h, w)
+        Image.fromarray(new_mask, "RGB").save(mask_path, "PNG")
+
+        print(f"[recalc-from-edit] min_region={min_region}, filled={filled}")
+        return {"ok": True, "min_region": min_region, "filled": filled}
+    except Exception as exc:
+        _tb.print_exc()
+        return {"error": str(exc)}
+
+
+@app.post("/api/color-propagate/{job_id}")
+async def color_propagate(
+    job_id: str,
+    tolerance: int = Form(30),
+    mask: Optional[UploadFile] = File(None),
+):
+    """Group opaque pixels by base-image color similarity + spatial connectivity.
+
+    Same color (within tolerance) AND connected/nearby pixels → same mask group.
+    Each connected region of similar color gets assigned a unique body-part color.
+    """
+    import traceback as _tb
+    try:
+        return await _color_propagate_impl(job_id, tolerance, mask)
+    except Exception as exc:
+        _tb.print_exc()
+        return {"error": str(exc)}
+
+
+async def _color_propagate_impl(job_id, tolerance, mask):
+    """Quantize base-image colors into buckets, then label connected components.
+
+    1. Each pixel's RGB is quantized by dividing by `tolerance` (bucket size).
+       Pixels with the same bucket = same color.
+    2. Connected components of same-bucket opaque pixels form regions.
+    3. Each region is assigned the body-part color from the current mask that
+       covers the majority of its pixels. Unmatched regions cycle through colors.
+    """
+    import io as _io
+
+    out_dir = RESULTS_DIR / job_id
+    mask_path = out_dir / "mask.png"
+    base_img_path = out_dir / "_base_image.png"
+
+    if not base_img_path.exists():
+        return {"error": "Required files not found."}
+
+    # Load current mask as guide for assigning part colors
+    if mask is not None:
+        mask_bytes = await mask.read()
+        current_mask = _quantize_mask(Image.open(_io.BytesIO(mask_bytes)))
+    elif mask_path.exists():
+        current_mask = Image.open(mask_path).convert("RGB")
+    else:
+        current_mask = None
+
+    cur_group_map = None
+    if current_mask is not None:
+        cur_group_map = _mask_to_group_map(np.array(current_mask))
+
+    base_arr = np.array(Image.open(base_img_path).convert("RGBA"))
+    base_rgb = base_arr[:, :, :3]
+    base_alpha = base_arr[:, :, 3]
+    h, w = base_rgb.shape[:2]
+
+    opaque = base_alpha > 10
+    if not opaque.any():
+        return {"ok": True, "changed": 0, "groups": 0}
+
+    # Step 1: Quantize each pixel's color into a bucket
+    # tolerance acts as bucket size: RGB(120,45,200) with tol=20 → bucket(6,2,10)
+    bucket_size = max(tolerance, 1)
+    buckets = (base_rgb.astype(np.int32) // bucket_size)  # (h, w, 3)
+
+    # Encode bucket as single int for fast comparison: r*K*K + g*K + b
+    K = (256 // bucket_size) + 1
+    bucket_id = buckets[:, :, 0] * K * K + buckets[:, :, 1] * K + buckets[:, :, 2]
+
+    # Step 2: Find connected components of same-bucket opaque pixels
+    # Two adjacent pixels connect only if same bucket AND both opaque
+    # Use scipy.ndimage.label with a custom check via pre-masked array
+
+    # Create a unique ID per bucket, but set transparent pixels to -1
+    pixel_id = np.where(opaque, bucket_id, -1)
+
+    # Build binary masks: horizontal and vertical same-bucket adjacency
+    same_h = (pixel_id[:, :-1] == pixel_id[:, 1:]) & (pixel_id[:, :-1] >= 0)
+    same_v = (pixel_id[:-1, :] == pixel_id[1:, :]) & (pixel_id[:-1, :] >= 0)
+
+    # BFS with same-bucket constraint (not tolerance-based adjacency)
+    from collections import deque
+    label_map = np.zeros((h, w), dtype=np.int32)
+    visited = np.zeros((h, w), dtype=bool)
+    current_label = 0
+
+    for sy in range(h):
+        for sx in range(w):
+            if visited[sy, sx] or not opaque[sy, sx]:
+                continue
+            current_label += 1
+            queue = deque([(sy, sx)])
+            visited[sy, sx] = True
+            label_map[sy, sx] = current_label
+
+            while queue:
+                y, x = queue.popleft()
+                # Right
+                if x + 1 < w and not visited[y, x + 1] and same_h[y, x]:
+                    visited[y, x + 1] = True
+                    label_map[y, x + 1] = current_label
+                    queue.append((y, x + 1))
+                # Left
+                if x - 1 >= 0 and not visited[y, x - 1] and same_h[y, x - 1]:
+                    visited[y, x - 1] = True
+                    label_map[y, x - 1] = current_label
+                    queue.append((y, x - 1))
+                # Down
+                if y + 1 < h and not visited[y + 1, x] and same_v[y, x]:
+                    visited[y + 1, x] = True
+                    label_map[y + 1, x] = current_label
+                    queue.append((y + 1, x))
+                # Up
+                if y - 1 >= 0 and not visited[y - 1, x] and same_v[y - 1, x]:
+                    visited[y - 1, x] = True
+                    label_map[y - 1, x] = current_label
+                    queue.append((y - 1, x))
+
+    n_groups = current_label
+    print(f"[color-propagate] Found {n_groups} connected color regions (bucket_size={bucket_size})")
+
+    # Step 3: Assign each region a body-part color based on current mask
+    # For each connected region, find which mask color covers most of its pixels.
+    # Regions with no mask coverage get a cycling fallback color.
+    part_names = list(BODY_PART_COLORS.keys())
+    n_parts = len(part_names)
+
+    group_sizes = np.bincount(label_map.ravel(), minlength=n_groups + 1)
+    sorted_labels = sorted(range(1, n_groups + 1), key=lambda g: -group_sizes[g])
+
+    group_to_gid = {}
+    fallback_idx = 0
+
+    for lbl in sorted_labels:
+        if group_sizes[lbl] == 0:
+            continue
+
+        assigned_gid = None
+
+        # Check current mask: which body part covers most pixels in this region?
+        if cur_group_map is not None:
+            region_mask = (label_map == lbl)
+            mask_vals = cur_group_map[region_mask]
+            # Count votes per body part (ignore 0 = background)
+            counts = np.bincount(mask_vals, minlength=n_parts + 1)
+            counts[0] = 0  # don't count background
+            if counts.max() > 0:
+                assigned_gid = int(counts.argmax())
+
+        if assigned_gid is None or assigned_gid == 0:
+            # Fallback: cycle through colors for unmatched regions
+            assigned_gid = (fallback_idx % n_parts) + 1
+            fallback_idx += 1
+
+        group_to_gid[lbl] = assigned_gid
+
+    group_map = np.zeros((h, w), dtype=np.int32)
+    for lbl, gid in group_to_gid.items():
+        group_map[label_map == lbl] = gid
+
+    new_mask = _group_map_to_mask_array(group_map, h, w)
+    Image.fromarray(new_mask, "RGB").save(mask_path, "PNG")
+
+    matched = sum(1 for lbl in sorted_labels if group_sizes[lbl] > 0) - fallback_idx
+    print(f"[color-propagate] {n_groups} regions: {matched} matched from mask, {fallback_idx} fallback")
+    return {"ok": True, "changed": int(opaque.sum()), "groups": n_groups, "matched": matched}
+
+
+@app.post("/api/fill-unmapped/{job_id}")
+async def fill_unmapped(job_id: str):
+    """Fill unmasked opaque areas with the nearest mask color."""
+    out_dir = RESULTS_DIR / job_id
+    mask_path = out_dir / "mask.png"
+    base_img_path = out_dir / "_base_image.png"
+
+    if not mask_path.exists() or not base_img_path.exists():
+        return {"error": "Required files not found."}
+
+    mask_arr = np.array(Image.open(mask_path).convert("RGB"))
+    alpha = np.array(Image.open(base_img_path).convert("RGBA"))[:, :, 3]
+    h, w = mask_arr.shape[:2]
+
+    group_map = _mask_to_group_map(mask_arr)
+    filled_count = _fill_unmapped_pixels(group_map, alpha)
+
+    new_mask = _group_map_to_mask_array(group_map, h, w)
     Image.fromarray(new_mask, "RGB").save(mask_path, "PNG")
     print(f"[fill-unmapped] filled {filled_count} pixels")
 

@@ -6,6 +6,7 @@ import ResultsPanel from "./components/ResultsPanel";
 
 export default function App() {
   const [imageFile, setImageFile] = useState(null);
+  const [fullImageFile, setFullImageFile] = useState(null);
   const [maskFile, setMaskFile] = useState(null);
   const [removeBg, setRemoveBg] = useState(true);
   const [autoMask, setAutoMask] = useState(true);
@@ -77,6 +78,7 @@ export default function App() {
 
     const form = new FormData();
     form.append("image", imageFile);
+    if (fullImageFile) form.append("full_image", fullImageFile);
     if (maskFile) form.append("mask", maskFile);
     form.append("remove_bg", removeBg);
     form.append("auto_mask", autoMask);
@@ -96,7 +98,7 @@ export default function App() {
       setStatus("error");
       setError("Failed to connect to the server.");
     }
-  }, [imageFile, maskFile, removeBg, autoMask]);
+  }, [imageFile, fullImageFile, maskFile, removeBg, autoMask]);
 
   // Step 2: Send (edited) mask and extract parts
   const handleContinue = useCallback(
@@ -135,10 +137,10 @@ export default function App() {
   const isProcessing = status === "processing";
   const isBusy = isProcessing || status === "mask_ready";
 
-  // Pick best image URL for the mask editor background
+  // Pick best image URL for the mask editor background (use base image)
   const editorImageUrl =
     jobId &&
-    `/api/results/${jobId}/${files.includes("nobg.png") ? "nobg.png" : "_processed_image.png"}`;
+    `/api/results/${jobId}/${files.includes("nobg.png") ? "nobg.png" : "_base_image.png"}`;
 
   return (
     <div className="max-w-3xl mx-auto px-4 py-8 space-y-6">
@@ -149,11 +151,18 @@ export default function App() {
         Upload a character image to split it into body-part layers.
       </p>
 
-      {/* Image upload */}
+      {/* Base color image upload */}
       <ImageUploader
-        label="Character Image"
+        label="Base Color Image (for mask generation)"
         onFileSelect={setImageFile}
         required
+        disabled={isBusy}
+      />
+
+      {/* Full complete image upload (optional) */}
+      <ImageUploader
+        label="Full Complete Image (optional — for extraction)"
+        onFileSelect={setFullImageFile}
         disabled={isBusy}
       />
 

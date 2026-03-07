@@ -145,8 +145,12 @@ export default function MaskEditor({ imageUrl, maskUrl, jobId, onContinue }) {
   // Alpha mask from original image — prevents painting on transparent areas
   const alphaMaskRef = useRef(null); // Uint8Array (w*h), 1=opaque, 0=transparent
 
+
   // Dirty flag — true once the user modifies the mask
   const [dirty, setDirty] = useState(false);
+
+  // API error display
+  const [apiError, setApiError] = useState(null);
 
   // Undo stack
   const undoStack = useRef([]);
@@ -587,6 +591,7 @@ export default function MaskEditor({ imageUrl, maskUrl, jobId, onContinue }) {
   const handleRecalc = useCallback(async () => {
     if (!jobId) return;
     setRecalcLoading(true);
+    setApiError(null);
     try {
       const form = new FormData();
       form.append("min_region", minRegion);
@@ -595,14 +600,15 @@ export default function MaskEditor({ imageUrl, maskUrl, jobId, onContinue }) {
         body: form,
       });
       const data = await res.json();
-      if (data.ok) {
-        // Reload the updated mask onto canvas (cache-bust with timestamp)
+      if (data.error) {
+        setApiError(data.error);
+      } else if (data.ok) {
         loadMaskOnCanvas(`/api/results/${jobId}/mask.png?t=${Date.now()}`);
         setDirty(false);
         undoStack.current = [];
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      setApiError("Network error: " + err.message);
     } finally {
       setRecalcLoading(false);
     }
@@ -612,20 +618,91 @@ export default function MaskEditor({ imageUrl, maskUrl, jobId, onContinue }) {
   const handleFillUnmapped = useCallback(async () => {
     if (!jobId) return;
     setFillLoading(true);
+    setApiError(null);
     try {
       const res = await fetch(`/api/fill-unmapped/${jobId}`, { method: "POST" });
       const data = await res.json();
-      if (data.ok) {
+      if (data.error) {
+        setApiError(data.error);
+      } else if (data.ok) {
         loadMaskOnCanvas(`/api/results/${jobId}/mask.png?t=${Date.now()}`);
         setDirty(false);
         undoStack.current = [];
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      setApiError("Network error: " + err.message);
     } finally {
       setFillLoading(false);
     }
   }, [jobId, loadMaskOnCanvas]);
+
+  const [colorTolerance, setColorTolerance] = useState(30);
+  const [colorPropLoading, setColorPropLoading] = useState(false);
+  const handleColorPropagate = useCallback(async () => {
+    if (!jobId) return;
+    setColorPropLoading(true);
+    setApiError(null);
+    try {
+      // Send current canvas mask so server uses it to guide part assignment
+      const blob = await new Promise((resolve) =>
+        canvasRef.current.toBlob(resolve, "image/png")
+      );
+      const form = new FormData();
+      form.append("mask", blob, "mask.png");
+      form.append("tolerance", colorTolerance);
+      const res = await fetch(`/api/color-propagate/${jobId}`, {
+        method: "POST",
+        body: form,
+      });
+      const data = await res.json();
+      if (data.error) {
+        setApiError(data.error);
+      } else if (data.ok) {
+        loadMaskOnCanvas(`/api/results/${jobId}/mask.png?t=${Date.now()}`);
+        setDirty(false);
+        undoStack.current = [];
+      }
+    } catch (err) {
+      setApiError("Network error: " + err.message);
+    } finally {
+      setColorPropLoading(false);
+    }
+  }, [jobId, colorTolerance, loadMaskOnCanvas]);
+
+  const [recalcEditLoading, setRecalcEditLoading] = useState(false);
+
+  const handleRecalcFromEdit = useCallback(async () => {
+    if (!jobId) return;
+    setRecalcEditLoading(true);
+    setApiError(null);
+    try {
+      // Export current canvas as the base mask
+      const blob = await new Promise((resolve) =>
+        canvasRef.current.toBlob(resolve, "image/png")
+      );
+      const form = new FormData();
+      form.append("mask", blob, "mask.png");
+      form.append("min_region", minRegion);
+      form.append("fill_gaps", "true");
+
+      const res = await fetch(`/api/recalc-from-edit/${jobId}`, {
+        method: "POST",
+        body: form,
+      });
+      const data = await res.json();
+      if (data.error) {
+        setApiError(data.error);
+      } else if (data.ok) {
+        loadMaskOnCanvas(`/api/results/${jobId}/mask.png?t=${Date.now()}`);
+        setDirty(false);
+        undoStack.current = [];
+      }
+    } catch (err) {
+      setApiError("Network error: " + err.message);
+    } finally {
+      setRecalcEditLoading(false);
+    }
+  }, [jobId, minRegion, loadMaskOnCanvas]);
 
   const TOOLS = [
     { id: "brush", label: "Brush" },
@@ -752,6 +829,54 @@ export default function MaskEditor({ imageUrl, maskUrl, jobId, onContinue }) {
           <span className="text-xs text-gray-500">
             Fill unmasked opaque areas with nearest color
           </span>
+        </div>
+      )}
+
+      {/* Color propagate from base image */}
+      {jobId && (
+        <div className="flex items-center gap-3 bg-gray-800 rounded-lg p-3">
+          <label className="flex items-center gap-2 text-sm text-gray-300">
+            Color Tol
+            <input
+              type="range" min={5} max={80} step={5} value={colorTolerance}
+              onChange={(e) => setColorTolerance(Number(e.target.value))}
+              className="w-24"
+            />
+            <span className="w-8 text-right">{colorTolerance}</span>
+          </label>
+          <button
+            onClick={handleColorPropagate}
+            disabled={colorPropLoading}
+            className="px-4 py-1.5 rounded text-xs font-semibold bg-orange-600 hover:bg-orange-500 disabled:bg-gray-700 text-white transition-colors whitespace-nowrap"
+          >
+            {colorPropLoading ? "Propagating..." : "Color Propagate"}
+          </button>
+          <span className="text-xs text-gray-500">
+            Group same-color nearby pixels into mask regions
+          </span>
+        </div>
+      )}
+
+      {/* Recalc from edited mask */}
+      {jobId && (
+        <div className="flex items-center gap-3 bg-gray-800 rounded-lg p-3">
+          <button
+            onClick={handleRecalcFromEdit}
+            disabled={recalcEditLoading}
+            className="px-4 py-1.5 rounded text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 text-white transition-colors whitespace-nowrap"
+          >
+            {recalcEditLoading ? "Processing..." : "Recalc from Edit"}
+          </button>
+          <span className="text-xs text-gray-500">
+            Use current edited mask as base — cleanup small regions + fill gaps (min {minRegion}px)
+          </span>
+        </div>
+      )}
+
+      {/* API error */}
+      {apiError && (
+        <div className="bg-red-900/40 border border-red-700 text-red-300 text-sm rounded-lg p-2">
+          {apiError}
         </div>
       )}
 
